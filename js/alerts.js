@@ -1,42 +1,71 @@
 // Warnausgabe: Sprache, Ton, Vibration
-let audioCtx = null;
-let idleTimer = null;
-
 /*
- * Wichtig fürs Auto: Ein dauerhaft laufender AudioContext hält auf dem iPhone
- * die Audioausgabe offen. Über Bluetooth/CarPlay ist das als leises Rauschen
- * hörbar und unterbricht immer wieder die Musik einer anderen App. Deshalb
- * läuft der AudioContext nur, solange ein Signalton spielt, und wird danach
- * sofort angehalten.
- *
- * Zusätzlich (Safari 17+): Audio-Sitzung als "ambient" anmelden, d. h. mit
- * anderer Wiedergabe mischen statt sie zu unterbrechen; für den Signalton
- * kurz "transient" (Musik wird nur leiser gestellt, wie bei Navi-Ansagen).
+ * Signalton ohne Web Audio:
+ * Ein AudioContext hält – auch angehalten – in vielen Browsern (vor allem auf
+ * dem iPhone) die Audioausgabe offen. Das ist als leises Rauschen hörbar und
+ * stört Musik anderer Apps (über Bluetooth/CarPlay). Deshalb wird der Ton als
+ * kurze, im Speicher erzeugte WAV-Datei über ein normales <audio>-Element
+ * abgespielt; danach gibt der Browser die Ausgabe von selbst wieder frei.
  */
+const players = {};      // 'normal' | 'urgent' -> HTMLAudioElement
+let unlocked = false;
+
 function setSessionType(type) {
+  // Safari 17+: mit Musik mischen statt sie zu unterbrechen
   try { if (navigator.audioSession) navigator.audioSession.type = type; } catch { /* nicht unterstützt */ }
 }
 
-function suspendSoon(ms) {
-  clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => {
-    if (!audioCtx || audioCtx.state !== 'running') { setSessionType('ambient'); return; }
-    audioCtx.suspend().catch(() => {}).finally(() => setSessionType('ambient'));
-  }, ms);
+/** Tonfolge als WAV (16 Bit, mono) erzeugen */
+function makeWav(freqs, toneSec = 0.18, gapSec = 0.04, rate = 22050) {
+  const toneN = Math.round(toneSec * rate), gapN = Math.round(gapSec * rate);
+  const n = freqs.length * (toneN + gapN);
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, n * 2, true);
+  let o = 44;
+  for (const f of freqs) {
+    for (let i = 0; i < toneN; i++) {
+      // weiche Hüllkurve gegen Knacken
+      const env = Math.min(1, i / (0.02 * rate), (toneN - i) / (0.06 * rate));
+      v.setInt16(o, Math.round(Math.sin((2 * Math.PI * f * i) / rate) * env * 0.35 * 32767), true);
+      o += 2;
+    }
+    for (let i = 0; i < gapN; i++) { v.setInt16(o, 0, true); o += 2; }
+  }
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+
+function player(kind) {
+  if (!players[kind]) {
+    const a = new Audio(makeWav(kind === 'urgent' ? [880, 660, 880, 660] : [740, 990]));
+    a.preload = 'auto';
+    players[kind] = a;
+  }
+  return players[kind];
 }
 
 /**
- * Muss aus einer Nutzeraktion heraus aufgerufen werden (Autoplay-Regeln).
- * withTone=false: Signalton ist ausgeschaltet – dann gar keinen AudioContext anlegen.
+ * Muss aus einer Nutzeraktion heraus aufgerufen werden (Autoplay-Regeln):
+ * spielt die Töne einmal stumm an, damit sie später ohne Tippen abspielbar sind.
+ * withTone=false: Signalton ist ausgeschaltet – dann nichts vorbereiten.
  */
 export function unlockAudio(withTone = true) {
   setSessionType('ambient');
-  if (withTone) {
-    try {
-      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      // kurz starten (gibt den Ton für später frei), dann gleich wieder anhalten
-      audioCtx.resume().catch(() => {}).finally(() => suspendSoon(300));
-    } catch { /* kein Audio verfügbar */ }
+  if (withTone && !unlocked) {
+    for (const kind of ['normal', 'urgent']) {
+      try {
+        const a = player(kind);
+        a.muted = true;
+        const done = () => { a.pause(); a.currentTime = 0; a.muted = false; };
+        const pr = a.play();
+        if (pr) pr.then(done, done); else done();
+      } catch { /* kein Audio verfügbar */ }
+    }
+    unlocked = true;
   }
   try {
     // iOS: Sprachausgabe einmal mit leerem Text "freischalten"
@@ -44,27 +73,14 @@ export function unlockAudio(withTone = true) {
   } catch { /* ignorieren */ }
 }
 
-export async function beep(urgent = false) {
-  if (!audioCtx) return;
-  clearTimeout(idleTimer);
-  setSessionType('transient');
-  try { await audioCtx.resume(); } catch { /* ignorieren */ }
-  const tones = urgent ? [880, 660, 880, 660] : [740, 990];
-  let t = audioCtx.currentTime + 0.02;
-  for (const f of tones) {
-    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-    o.type = 'sine';
-    o.frequency.value = f;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.35, t + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
-    o.connect(g).connect(audioCtx.destination);
-    o.start(t);
-    o.stop(t + 0.2);
-    t += 0.22;
-  }
-  // nach dem letzten Ton wieder anhalten
-  suspendSoon(tones.length * 220 + 400);
+export function beep(urgent = false) {
+  if (!unlocked) return;
+  try {
+    const a = player(urgent ? 'urgent' : 'normal');
+    a.muted = false;
+    a.currentTime = 0;
+    a.play().catch(() => {});
+  } catch { /* ignorieren */ }
 }
 
 let germanVoice = null;
