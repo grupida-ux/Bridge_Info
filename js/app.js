@@ -538,7 +538,7 @@ function fireAlert(item, warn) {
 
 /* ---------------- GPS starten/stoppen ---------------- */
 async function start() {
-  unlockAudio();
+  unlockAudio(settings.sound);
   if (!('geolocation' in navigator)) { toast('Dieses Gerät unterstützt keine Ortung'); return; }
   stopDemo();
   state.tracking = true;
@@ -752,7 +752,7 @@ function clearRoute() {
 /* ---------------- Demo / Simulation ---------------- */
 function startDemo(noRoute = false) {
   if (!state.route) { toast('Für die Demo zuerst ein Ziel suchen (oder lange auf die Karte tippen)'); return; }
-  unlockAudio();
+  unlockAudio(settings.sound);
   if (state.watchId != null) navigator.geolocation.clearWatch(state.watchId);
   state.watchId = null;
   stopDemo();
@@ -857,6 +857,7 @@ dlg.addEventListener('close', () => {
     settings[el.name] = el.type === 'checkbox' ? el.checked : Number(el.value) || 0;
   }
   save('bridgeinfo.settings', settings);
+  if (settings.sound && state.tracking) unlockAudio(true); // Ton nachträglich eingeschaltet
   if (state.routeBridgesAll) state.routeBridges = state.routeBridgesAll.filter(visible);
   drawAreaBridges();
   drawRouteBridges();
@@ -865,7 +866,7 @@ dlg.addEventListener('close', () => {
   toast('Einstellungen gespeichert');
 });
 $('btn-test').addEventListener('click', () => {
-  unlockAudio();
+  unlockAudio(settings.sound);
   fireAlert({ type: 'over', name: 'Testbrücke', distance: settings.alertDistance, length: 350, height: 25, point: { lat: 0, lon: 0 } }, null);
 });
 
